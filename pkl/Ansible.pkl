@@ -21,6 +21,7 @@ open class Task {
   tags: Listing<String>?
   changed_when: (String | Boolean)?
   failed_when: (String | Boolean)?
+  no_log: Boolean?
   args: Mapping?
   // block form
   block: Listing<Task>?
@@ -80,6 +81,7 @@ function taskToYaml(t: Task): Mapping = new Mapping {
   when (t.tags != null) { ["tags"] = t.tags }
   when (t.changed_when != null) { ["changed_when"] = t.changed_when }
   when (t.failed_when != null) { ["failed_when"] = t.failed_when }
+  when (t.no_log != null) { ["no_log"] = t.no_log }
   when (t.args != null) { ["args"] = t.args }
   when (t is Handler && (t as Handler).listen != null) { ["listen"] = (t as Handler).listen }
 }
