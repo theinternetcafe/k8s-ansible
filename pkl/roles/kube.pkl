@@ -676,5 +676,175 @@ role: Ansible.Role = new {
         notify = "reboot server"
       }
     }
+
+    // Rolling kubeadm upgrade for a SINGLE node (driven one node at a time via
+    // `--limit` + `-e target_node=<k8s node name>`). Self-detects the first
+    // control-plane node (runs `upgrade apply`) vs. all others (`upgrade node`)
+    // by reading the cluster's kubernetesVersion from kubeadm-config. Drain and
+    // uncordon are delegated to a healthy control-plane peer.
+    ["upgrade"] = new Listing {
+      new Ansible.Task {
+        name = "Point kubernetes repo at target minor v{{ kube.version }}"
+        `module` = "ansible.builtin.yum_repository"
+        params = new Mapping {
+          ["name"] = "kubernetes"
+          ["description"] = "Kubernetes"
+          ["baseurl"] =
+            "https://pkgs.k8s.io/core:/stable:/v{{ kube.version.split('.')[0] }}.{{ kube.version.split('.')[1] }}/rpm/"
+          ["gpgkey"] =
+            "https://pkgs.k8s.io/core:/stable:/v{{ kube.version.split('.')[0] }}.{{ kube.version.split('.')[1] }}/rpm/repodata/repomd.xml.key"
+          ["gpgcheck"] = "yes"
+          ["enabled"] = "yes"
+          ["exclude"] = "kubelet kubeadm kubectl"
+        }
+      }
+      new Ansible.Task {
+        name = "Upgrade kubeadm to {{ kube.version }} first"
+        `module` = "ansible.builtin.package"
+        params = new Mapping {
+          ["name"] = "kubeadm-{{ kube.version }}"
+          ["state"] = "present"
+          ["disable_excludes"] = "all"
+        }
+      }
+      new Ansible.Task {
+        name = "Read cluster kubernetesVersion (decides apply vs node)"
+        `module` = "ansible.builtin.shell"
+        params =
+          "kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' | awk '/kubernetesVersion/ {print $2}'"
+        delegate_to = "{{ (groups['control_plane'] | difference([inventory_hostname]))[0] }}"
+        register = "cluster_kube_version"
+        changed_when = false
+      }
+      new Ansible.Task {
+        // Skip the kube-proxy + coredns addon phases: this cluster was init'd with
+        // --skip-phases=addon/kube-proxy (Cilium kube-proxy replacement) and its
+        // CoreDNS Corefile is Flux-managed (coredns-istio-hack, whose `rewrite ...
+        // answer` plugin kubeadm's migrator can't parse). Ignore that migration
+        // preflight so kubeadm upgrades only the control-plane and leaves the
+        // Flux/Cilium-owned addons untouched.
+        name = "kubeadm upgrade apply (first control-plane node)"
+        `module` = "ansible.builtin.command"
+        params =
+          "kubeadm upgrade apply -y v{{ kube.version }} --skip-phases=addon/kube-proxy,addon/coredns --ignore-preflight-errors=CoreDNSUnsupportedPlugins"
+        `when` = "inventory_hostname in groups['control_plane'] and cluster_kube_version.stdout != 'v' ~ kube.version"
+      }
+      new Ansible.Task {
+        name = "kubeadm upgrade node (subsequent control-plane + workers)"
+        `module` = "ansible.builtin.command"
+        params = "kubeadm upgrade node --ignore-preflight-errors=CoreDNSUnsupportedPlugins"
+        `when` = "inventory_hostname not in groups['control_plane'] or cluster_kube_version.stdout == 'v' ~ kube.version"
+      }
+      new Ansible.Task {
+        name = "Drain {{ target_node }} (from a control-plane peer)"
+        `module` = "ansible.builtin.command"
+        params =
+          "kubectl --kubeconfig /etc/kubernetes/admin.conf drain {{ target_node }} --ignore-daemonsets --delete-emptydir-data --force --timeout=300s"
+        delegate_to = "{{ (groups['control_plane'] | difference([inventory_hostname]))[0] }}"
+      }
+      new Ansible.Task {
+        name = "Upgrade kubelet + kubectl to {{ kube.version }}"
+        `module` = "ansible.builtin.package"
+        params = new Mapping {
+          ["name"] = "{{ item }}"
+          ["state"] = "present"
+          ["disable_excludes"] = "all"
+        }
+        with_items = new Listing { "kubelet-{{ kube.version }}"; "kubectl-{{ kube.version }}" }
+      }
+      new Ansible.Task {
+        name = "Reload systemd + restart kubelet"
+        `module` = "ansible.builtin.systemd"
+        params = new Mapping {
+          ["name"] = "kubelet"
+          ["state"] = "restarted"
+          ["daemon_reload"] = true
+        }
+      }
+      new Ansible.Task {
+        name = "Uncordon {{ target_node }} (from a control-plane peer)"
+        `module` = "ansible.builtin.command"
+        params = "kubectl --kubeconfig /etc/kubernetes/admin.conf uncordon {{ target_node }}"
+        delegate_to = "{{ (groups['control_plane'] | difference([inventory_hostname]))[0] }}"
+      }
+      new Ansible.Task {
+        name = "Wait for {{ target_node }} Ready on new version"
+        `module` = "ansible.builtin.command"
+        params =
+          "kubectl --kubeconfig /etc/kubernetes/admin.conf wait node/{{ target_node }} --for=condition=Ready --timeout=300s"
+        delegate_to = "{{ (groups['control_plane'] | difference([inventory_hostname]))[0] }}"
+        changed_when = false
+      }
+    }
+
+    // Enable host firewalld on a SINGLE node with the Cilium-aware port set
+    // (validated on us2). Self-contained so it can be rolled one node at a time
+    // via `--limit`, independent of a full provision run.
+    ["firewall"] = new Listing {
+      new Ansible.Task {
+        name = "Ensure firewalld installed"
+        `module` = "ansible.builtin.package"
+        params = new Mapping { ["name"] = "firewalld"; ["state"] = "present" }
+      }
+      new Ansible.Task {
+        name = "Enable + start firewalld"
+        `module` = "ansible.builtin.service"
+        params = new Mapping { ["name"] = "firewalld"; ["state"] = "started"; ["enabled"] = "yes" }
+      }
+      new Ansible.Task {
+        name = "Open kubernetes firewall ports"
+        `module` = "ansible.posix.firewalld"
+        params = new Mapping {
+          ["port"] = "{{ item }}"
+          ["permanent"] = "yes"
+          ["immediate"] = "yes"
+          ["state"] = "enabled"
+        }
+        with_items = "{{ kube_ports }}"
+      }
+      new Ansible.Task {
+        name = "Open custom (app) firewall ports"
+        `module` = "ansible.posix.firewalld"
+        params = new Mapping {
+          ["port"] = "{{ item }}"
+          ["permanent"] = "yes"
+          ["immediate"] = "yes"
+          ["state"] = "enabled"
+        }
+        with_items = "{{ ports }}"
+      }
+      new Ansible.Task {
+        name = "Add pod cidr to trusted zone"
+        `module` = "ansible.posix.firewalld"
+        params = new Mapping {
+          ["zone"] = "trusted"
+          ["source"] = "{{ kube_pod_cidr }}"
+          ["state"] = "enabled"
+          ["permanent"] = "yes"
+          ["immediate"] = "yes"
+        }
+      }
+      new Ansible.Task {
+        name = "Add service cidr to trusted zone"
+        `module` = "ansible.posix.firewalld"
+        params = new Mapping {
+          ["zone"] = "trusted"
+          ["source"] = "{{ kube_service_cidr }}"
+          ["state"] = "enabled"
+          ["permanent"] = "yes"
+          ["immediate"] = "yes"
+        }
+      }
+      new Ansible.Task {
+        name = "Add forward to trusted zone"
+        `module` = "ansible.builtin.command"
+        params = "firewall-cmd --permanent --zone=trusted --add-forward"
+      }
+      new Ansible.Task {
+        name = "Reload firewalld"
+        `module` = "ansible.builtin.command"
+        params = "firewall-cmd --reload"
+      }
+    }
   }
 }

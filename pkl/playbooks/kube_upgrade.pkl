@@ -1,0 +1,14 @@
+import "../Ansible.pkl"
+
+// Rolling kubeadm upgrade of ONE node. Always run limited to a single host, e.g.
+//   ./run.sh -i inventory/us1.yml playbooks/kube_upgrade.yml \
+//     --limit controller-01.cloud-fortress.net -e target_node=controller-01
+// deploy-us1.sh's `upgrade --node <n>` wraps this (with cgroup-v2 + health gates).
+plays: Listing<Ansible.Play> = new {
+  new {
+    hosts = "all"
+    become = true
+    roles = new Listing { "kube" }
+    vars = new Mapping { ["action"] = "upgrade" }
+  }
+}

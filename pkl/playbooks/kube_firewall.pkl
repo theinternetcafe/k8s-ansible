@@ -1,0 +1,15 @@
+import "../Ansible.pkl"
+
+// Enable host firewalld on ONE node with the Cilium-aware port set. Always run
+// limited to a single host, e.g.
+//   ./run.sh -i inventory/us1.yml playbooks/kube_firewall.yml \
+//     --limit controller-01.cloud-fortress.net
+// deploy-us1.sh's `firewall --node <n>` wraps this.
+plays: Listing<Ansible.Play> = new {
+  new {
+    hosts = "all"
+    become = true
+    roles = new Listing { "kube" }
+    vars = new Mapping { ["action"] = "firewall" }
+  }
+}

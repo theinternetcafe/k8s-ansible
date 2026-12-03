@@ -9,6 +9,8 @@ import "playbooks/kube_flux.pkl" as pbFlux
 import "playbooks/kube_init.pkl" as pbInit
 import "playbooks/kube_join.pkl" as pbJoin
 import "playbooks/kube_reset.pkl" as pbReset
+import "playbooks/kube_upgrade.pkl" as pbUpgrade
+import "playbooks/kube_firewall.pkl" as pbFirewall
 import "playbooks/restart.pkl" as pbRestart
 import "roles/common.pkl" as common
 import "roles/kube.pkl" as kube
@@ -23,6 +25,8 @@ output {
     ...Ansible.renderPlaybook("kube_init", pbInit.plays)
     ...Ansible.renderPlaybook("kube_join", pbJoin.plays)
     ...Ansible.renderPlaybook("kube_reset", pbReset.plays)
+    ...Ansible.renderPlaybook("kube_upgrade", pbUpgrade.plays)
+    ...Ansible.renderPlaybook("kube_firewall", pbFirewall.plays)
     ...Ansible.renderPlaybook("restart", pbRestart.plays)
   }
 }
